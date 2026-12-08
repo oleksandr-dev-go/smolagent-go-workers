@@ -46,16 +46,26 @@ func GenerateAndCompileWorker(ctx context.Context, baseDir string, patternKey st
 	}
 
 	workerDir := filepath.Join(baseDir, cleanKey)
-	if err := os.MkdirAll(workerDir, 0o755); err != nil {
-		return nil, fmt.Errorf("create worker directory: %w", err)
-	}
-
-	srcPath := filepath.Join(workerDir, "main.go")
 	binName := "worker"
 	if os.PathSeparator == '\\' {
 		binName = "worker.exe"
 	}
 	binPath := filepath.Join(workerDir, binName)
+
+	// Reuse an already compiled binary on disk to avoid redundant rebuilds on repeated hits.
+	if info, err := os.Stat(binPath); err == nil && !info.IsDir() && info.Size() > 0 {
+		return &CompiledWorker{
+			patternKey: patternKey,
+			binaryPath: binPath,
+			timeout:    5 * time.Second,
+		}, nil
+	}
+
+	if err := os.MkdirAll(workerDir, 0o755); err != nil {
+		return nil, fmt.Errorf("create worker directory: %w", err)
+	}
+
+	srcPath := filepath.Join(workerDir, "main.go")
 
 	// Generated standalone worker source code with English comments.
 	// In the next iteration, an LLM can synthesize domain-specific logic here.
@@ -106,3 +116,5 @@ func main() {
 // 2. Production containerization: Generate a multi-stage Dockerfile alongside the
 //    worker source, build a versioned container image in an isolated build pipeline,
 //    and register its network endpoint in the routing table after health checks.
+// 3. Governance & studio mode: Generate a synthesis/verification report and require
+//    explicit Administrator approval before promoting workers into a production studio mode.

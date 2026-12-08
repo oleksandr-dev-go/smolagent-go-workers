@@ -76,3 +76,17 @@ If the live LLM call fails (for example, missing/invalid key, network error, or 
     go mod tidy
     go get modernc.org/sqlite
     go run cmd/main.go
+
+### Compiled Workers (`ENABLE_COMPILED_WORKER`)
+
+By default, `Synthesizer` uses a deterministic local stub. Set `ENABLE_COMPILED_WORKER=true` to compile standalone Go workers once a pattern repeats (`hits >= 2`):
+
+```bash
+ENABLE_COMPILED_WORKER=true go test -race ./...
+ENABLE_COMPILED_WORKER=true go run cmd/main.go
+```
+Generated binaries are written to `.generated_workers/` (git-ignored) and can be cleared with:
+
+```bash
+rm -rf .generated_workers/*
+```
