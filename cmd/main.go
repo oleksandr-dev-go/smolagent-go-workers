@@ -2,64 +2,89 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
-	"time"
-)
+	"log"
 
-// TaskRequest represents incoming user task payload
-type TaskRequest struct {
-	ID      string
-	Payload string
-}
+	// Import pure Go SQLite driver
+	_ "modernc.org/sqlite"
+
+	// Import our orchestrator packages
+	"smolagent-go-workers/router"
+)
 
 func main() {
 	ctx := context.Background()
 	fmt.Println("🚀 Home Lab: Initializing Go orchestrator core...")
 
-	// Example incoming recurring request
-	req := TaskRequest{
-		ID:      "req_001",
-		Payload: "Calculate SQL and generate summary for top clients",
+	// 1. Initialize local SQLite database
+	db, err := sql.Open("sqlite", "./database.db")
+	if err != nil {
+		log.Fatalf("Failed to open database: %v", err)
+	}
+	defer db.Close()
+
+	// 2. Set up initial tables (receipts and waiters)
+	if err := setupDatabase(db); err != nil {
+		log.Fatalf("Failed to set up database schema: %v", err)
 	}
 
-	// 1. Dynamic Routing Table Lookup (Hot Path)
-	workerURL, found := routingTableLookup(req.Payload)
-	
-	if found {
-		fmt.Printf("[Hot Path] Dynamic worker found! Executing via: %s\n", workerURL)
-		executeOnWorker(ctx, workerURL, req)
-		return
+	// 3. Initialize the Synthesizer for Cold Path
+	synth := router.NewSynthesizer(db)
+
+	// 4. Initialize the Router with the synthesizer callback
+	r := router.NewRouter(synth.SynthesizeAndSpawn)
+
+	// Define pattern and SQL task payload (JOIN query from Smolagents example)
+	patternKey := "sql_join_waiters_receipts"
+	taskQuery := `
+		SELECT w.waiter_name, SUM(r.total) AS total_tips 
+		FROM receipts r 
+		JOIN waiters w ON r.waiter_id = w.id 
+		GROUP BY w.waiter_name 
+		ORDER BY total_tips DESC 
+		LIMIT 1;
+	`
+
+	fmt.Println("\n--- Request 1: First time execution (Cold Path) ---")
+	result1, err := r.Route(ctx, patternKey, taskQuery)
+	if err != nil {
+		log.Fatalf("Execution error: %v", err)
+	}
+	fmt.Printf("Result:\n%s\n", result1)
+
+	fmt.Println("\n--- Request 2: Repeated pattern execution (Hot Path) ---")
+	result2, err := r.Route(ctx, patternKey, taskQuery)
+	if err != nil {
+		log.Fatalf("Execution error: %v", err)
+	}
+	fmt.Printf("Result:\n%s\n", result2)
+
+	fmt.Println("✨ Orchestration flow completed successfully with Zero Core Impact!")
+}
+
+// setupDatabase creates test tables and seeds sample data.
+func setupDatabase(db *sql.DB) error {
+	createTablesSQL := `
+	CREATE TABLE IF NOT EXISTS receipts (
+		id INTEGER PRIMARY KEY,
+		waiter_id INTEGER,
+		total REAL
+	);
+	CREATE TABLE IF NOT EXISTS waiters (
+		id INTEGER PRIMARY KEY,
+		waiter_name TEXT
+	);
+	`
+	if _, err := db.Exec(createTablesSQL); err != nil {
+		return err
 	}
 
-	// 2. Cold Phase (Synthesis / LLM reasoning)
-	fmt.Println("[Cold Path] Unique request. Engaging base reasoning engine...")
-	
-	// Simulating code synthesis and microservice worker spawning
-	newWorkerURL := synthesizeAndSpawnWorker(req.Payload)
+	_, _ = db.Exec("DELETE FROM receipts; DELETE FROM waiters;")
 
-	// Registering the new route for future requests
-	registerRoute(req.Payload, newWorkerURL)
-
-	fmt.Println("✨ New worker successfully created and added to the network with Zero Core Impact!")
-}
-
-// --- Stub functions for pattern demonstration ---
-
-func routingTableLookup(payload string) (string, bool) {
-	// In production, check Redis, SQLite, or sync.Map here
-	return "", false
-}
-
-func synthesizeAndSpawnWorker(payload string) string {
-	fmt.Println("   -> LLM analyzes the case, generates worker code, and spawns container...")
-	time.Sleep(1 * time.Second) // Simulating build & deployment
-	return "http://localhost:8081/execute"
-}
-
-func registerRoute(payload string, workerURL string) {
-	fmt.Printf("   -> Registering route: subsequent patterns will now map to %s\n", workerURL)
-}
-
-func executeOnWorker(ctx context.Context, url string, req TaskRequest) {
-	fmt.Printf("   -> Executed in microseconds on worker: %s\n", url)
+	_, err := db.Exec(`
+		INSERT INTO waiters (id, waiter_name) VALUES (1, 'Corey Johnson'), (2, 'Michael Watts'), (3, 'Margaret James');
+		INSERT INTO receipts (id, waiter_id, total) VALUES (1, 1, 45.50), (2, 2, 120.00), (3, 2, 85.20), (4, 3, 30.00);
+	`)
+	return err
 }
