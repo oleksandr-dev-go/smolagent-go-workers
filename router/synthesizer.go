@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"smolagent-go-workers/workers"
@@ -19,6 +20,8 @@ import (
 type Synthesizer struct {
 	db         *sql.DB
 	httpClient *http.Client
+	mu         sync.Mutex
+	hitCount   map[string]int
 }
 
 // NewSynthesizer initializes a new Synthesizer with access to the shared database.
@@ -28,6 +31,7 @@ func NewSynthesizer(db *sql.DB) *Synthesizer {
 		httpClient: &http.Client{
 			Timeout: 10 * time.Second,
 		},
+		hitCount: make(map[string]int),
 	}
 }
 
@@ -37,23 +41,33 @@ func NewSynthesizer(db *sql.DB) *Synthesizer {
 func (s *Synthesizer) SynthesizeAndSpawn(ctx context.Context, patternKey string, task string) (WorkerHandler, error) {
 	fmt.Printf("   -> [Synthesizer] Analyzing pattern '%s'...\n", patternKey)
 
-	// Optional prototype step: compile a standalone Go worker binary for recurring patterns
-	// when ENABLE_COMPILED_WORKER=true, keeping the core orchestrator unchanged.
-	if strings.EqualFold(os.Getenv("ENABLE_COMPILED_WORKER"), "true") {
+	s.mu.Lock()
+	if s.hitCount == nil {
+		s.hitCount = make(map[string]int)
+	}
+	s.hitCount[patternKey]++
+	hits := s.hitCount[patternKey]
+	s.mu.Unlock()
+
+	// Compile and spawn a standalone worker only once a pattern recurs (2nd+ hit),
+	// keeping the first Cold Path execution lightweight and core orchestrator untouched.
+	if hits >= 2 && strings.EqualFold(os.Getenv("ENABLE_COMPILED_WORKER"), "true") {
 		compiledWorker, err := GenerateAndCompileWorker(ctx, ".generated_workers", patternKey)
 		if err != nil {
 			fmt.Printf("   -> [Synthesizer] Compiled worker fallback (%v), using SQLWorker\n", err)
 			return workers.NewSQLWorker(s.db), nil
 		}
-		fmt.Printf("   -> [Synthesizer] Compiled standalone worker ready for: %s\n", patternKey)
+		fmt.Printf("   -> [Synthesizer] Compiled standalone worker ready for recurring pattern: %s (hit #%d)\n", patternKey, hits)
 		return compiledWorker, nil
-	} else {
+	}
+
+	if !strings.EqualFold(os.Getenv("ENABLE_COMPILED_WORKER"), "true") {
 		// Local deterministic stub kept enabled by default for stability, speed, and zero network flakiness.
 		// Enable USE_REAL_LLM=true when testing against a live LLM endpoint.
 		time.Sleep(500 * time.Millisecond)
 	}
 
-	fmt.Printf("   -> [Synthesizer] Worker ready for pattern: %s\n", patternKey)
+	fmt.Printf("   -> [Synthesizer] Worker ready for pattern: %s (hit #%d)\n", patternKey, hits)
 	return workers.NewSQLWorker(s.db), nil
 }
 
