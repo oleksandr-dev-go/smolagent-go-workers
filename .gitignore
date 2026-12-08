@@ -1,2 +1,4 @@
 dictionary.md
 PARKING.md
+# Generated standalone worker sources and compiled binaries (Cold/Hot Path prototype)
+.generated_workers/

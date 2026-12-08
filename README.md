@@ -62,6 +62,13 @@ If the live LLM call fails (for example, missing/invalid key, network error, or 
   - **Request 1 (`COLD_PATH`):** Invokes `Synthesizer`, runs the sample SQL `JOIN` query across `receipts` and `waiters`, prints `[ AGENT TRACE REPORT ]` with `COLD_PATH` and latency in hundreds of milliseconds (for example, `~315ms–505ms`), and outputs `waiter_name: Michael Watts total_tips: 205.2`.
   - **Request 2 (`HOT_PATH`):** Skips synthesis, reuses the cached worker from the registry, prints `[ AGENT TRACE REPORT ]` with `HOT_PATH` and latency in microseconds (`~190µs–300µs`), and returns the same result with `Zero Core Impact`.
 
+## Roadmap
+
+### Future Concept Evolution: Protobuf Contracts & Containerized Workers
+
+- **Protobuf & Typed RPC:** As the dynamic worker/microservice pattern matures beyond local CLI execution, synthesis can generate a pattern-scoped `.proto` contract and run `protoc` to generate Go client/server stubs over gRPC or RPC.
+- **Local vs. Production Spawning:** Local development can compile standalone binaries (`go build`) for fast iteration, while production deployments can generate a `Dockerfile`, validate generated code, build versioned container images in an isolated pipeline, and register healthy service endpoints for `HOT_PATH` routing with `Zero Core Impact`.
+
 ## Getting Started
 
     git clone https://github.com/oleksandr-dev-go/smolagent-go-workers.git

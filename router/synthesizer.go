@@ -37,11 +37,16 @@ func NewSynthesizer(db *sql.DB) *Synthesizer {
 func (s *Synthesizer) SynthesizeAndSpawn(ctx context.Context, patternKey string, task string) (WorkerHandler, error) {
 	fmt.Printf("   -> [Synthesizer] Analyzing pattern '%s'...\n", patternKey)
 
-	if strings.EqualFold(os.Getenv("USE_REAL_LLM"), "true") {
-		if err := s.callRealLLM(ctx, patternKey, task); err != nil {
-			// Fallback to local stub if live LLM call fails during experimentation
-			fmt.Printf("   -> [Synthesizer] Live LLM call failed (%v), falling back to local stub\n", err)
+	// Optional prototype step: compile a standalone Go worker binary for recurring patterns
+	// when ENABLE_COMPILED_WORKER=true, keeping the core orchestrator unchanged.
+	if strings.EqualFold(os.Getenv("ENABLE_COMPILED_WORKER"), "true") {
+		compiledWorker, err := GenerateAndCompileWorker(ctx, ".generated_workers", patternKey)
+		if err != nil {
+			fmt.Printf("   -> [Synthesizer] Compiled worker fallback (%v), using SQLWorker\n", err)
+			return workers.NewSQLWorker(s.db), nil
 		}
+		fmt.Printf("   -> [Synthesizer] Compiled standalone worker ready for: %s\n", patternKey)
+		return compiledWorker, nil
 	} else {
 		// Local deterministic stub kept enabled by default for stability, speed, and zero network flakiness.
 		// Enable USE_REAL_LLM=true when testing against a live LLM endpoint.
