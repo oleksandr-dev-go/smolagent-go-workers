@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -16,12 +17,49 @@ import (
 	"smolagent-go-workers/workers"
 )
 
+type backgroundBuildState string
+
+const (
+	buildStateIdle    backgroundBuildState = "idle"
+	buildStateRunning backgroundBuildState = "running"
+	buildStateReady   backgroundBuildState = "ready"
+	buildStateFailed  backgroundBuildState = "failed"
+)
+
 // Synthesizer handles Cold Path worker synthesis for unknown or recurring task patterns.
 type Synthesizer struct {
-	db         *sql.DB
-	httpClient *http.Client
-	mu         sync.Mutex
-	hitCount   map[string]int
+	db          *sql.DB
+	httpClient  *http.Client
+	mu          sync.Mutex
+	hitCount    map[string]int
+	inFlight    map[string]bool
+	buildStates map[string]backgroundBuildState
+	workersDir  string
+}
+
+func defaultWorkersDir() string {
+	dir, err := os.Getwd()
+	if err != nil {
+		return ".generated_workers"
+	}
+
+	for {
+		if _, statErr := os.Stat(filepath.Join(dir, "go.mod")); statErr == nil {
+			return filepath.Join(dir, ".generated_workers")
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return ".generated_workers"
+		}
+		dir = parent
+	}
+}
+
+func (s *Synthesizer) getWorkersDir() string {
+	if s.workersDir != "" {
+		return s.workersDir
+	}
+	return defaultWorkersDir()
 }
 
 // NewSynthesizer initializes a new Synthesizer with access to the shared database.
@@ -31,7 +69,9 @@ func NewSynthesizer(db *sql.DB) *Synthesizer {
 		httpClient: &http.Client{
 			Timeout: 10 * time.Second,
 		},
-		hitCount: make(map[string]int),
+		hitCount:    make(map[string]int),
+		inFlight:    make(map[string]bool),
+		buildStates: make(map[string]backgroundBuildState),
 	}
 }
 
@@ -45,30 +85,83 @@ func (s *Synthesizer) SynthesizeAndSpawn(ctx context.Context, patternKey string,
 	if s.hitCount == nil {
 		s.hitCount = make(map[string]int)
 	}
+	if s.buildStates == nil {
+		s.buildStates = make(map[string]backgroundBuildState)
+	}
 	s.hitCount[patternKey]++
 	hits := s.hitCount[patternKey]
+	state := s.buildStates[patternKey]
 	s.mu.Unlock()
 
-	// Compile and spawn a standalone worker only once a pattern recurs (2nd+ hit),
-	// keeping the first Cold Path execution lightweight and core orchestrator untouched.
-	if hits >= 2 && strings.EqualFold(os.Getenv("ENABLE_COMPILED_WORKER"), "true") {
-		compiledWorker, err := GenerateAndCompileWorker(ctx, ".generated_workers", patternKey)
-		if err != nil {
+	if strings.EqualFold(os.Getenv("ENABLE_COMPILED_WORKER"), "true") {
+		if hits == 2 {
+			s.triggerBackgroundWorkerBuild(ctx, patternKey)
+		}
+		if hits >= 3 && state == buildStateReady {
+			compiledWorker, err := GenerateAndCompileWorker(ctx, s.getWorkersDir(), patternKey)
+			if err == nil {
+				fmt.Printf("   -> [Synthesizer] Compiled standalone worker ready for recurring pattern: %s (hit #%d)\n", patternKey, hits)
+				return compiledWorker, nil
+			}
 			fmt.Printf("   -> [Synthesizer] Compiled worker fallback (%v), using SQLWorker\n", err)
 			return workers.NewSQLWorker(s.db), nil
 		}
-		fmt.Printf("   -> [Synthesizer] Compiled standalone worker ready for recurring pattern: %s (hit #%d)\n", patternKey, hits)
-		return compiledWorker, nil
-	}
-
-	if !strings.EqualFold(os.Getenv("ENABLE_COMPILED_WORKER"), "true") {
+	} else if strings.EqualFold(os.Getenv("USE_REAL_LLM"), "true") {
+		if err := s.callRealLLM(ctx, patternKey, task); err != nil {
+			fmt.Printf("   -> [Synthesizer] Live LLM call fallback (%v), using SQLWorker\n", err)
+		}
+	} else {
 		// Local deterministic stub kept enabled by default for stability, speed, and zero network flakiness.
-		// Enable USE_REAL_LLM=true when testing against a live LLM endpoint.
 		time.Sleep(500 * time.Millisecond)
 	}
 
 	fmt.Printf("   -> [Synthesizer] Worker ready for pattern: %s (hit #%d)\n", patternKey, hits)
 	return workers.NewSQLWorker(s.db), nil
+}
+
+// triggerBackgroundWorkerBuild compiles a standalone worker asynchronously on the 2nd hit
+// so the current request returns immediately without blocking on `go build`.
+func (s *Synthesizer) triggerBackgroundWorkerBuild(ctx context.Context, patternKey string) {
+	s.mu.Lock()
+	if s.inFlight == nil {
+		s.inFlight = make(map[string]bool)
+	}
+	if s.buildStates == nil {
+		s.buildStates = make(map[string]backgroundBuildState)
+	}
+	if s.inFlight[patternKey] || s.buildStates[patternKey] == buildStateReady {
+		s.mu.Unlock()
+		return
+	}
+	s.inFlight[patternKey] = true
+	s.buildStates[patternKey] = buildStateRunning
+	s.mu.Unlock()
+
+	fmt.Printf("   -> [Synthesizer] Scheduling background worker build for pattern: %s\n", patternKey)
+
+	go func() {
+		defer func() {
+			s.mu.Lock()
+			delete(s.inFlight, patternKey)
+			s.mu.Unlock()
+		}()
+
+		buildCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 25*time.Second)
+		defer cancel()
+
+		if _, err := GenerateAndCompileWorker(buildCtx, s.getWorkersDir(), patternKey); err != nil {
+			s.mu.Lock()
+			s.buildStates[patternKey] = buildStateFailed
+			s.mu.Unlock()
+			fmt.Printf("   -> [Synthesizer] Background worker build failed for %s: %v\n", patternKey, err)
+			return
+		}
+
+		s.mu.Lock()
+		s.buildStates[patternKey] = buildStateReady
+		s.mu.Unlock()
+		fmt.Printf("   -> [Synthesizer] Background worker binary ready for pattern: %s\n", patternKey)
+	}()
 }
 
 type chatCompletionRequest struct {

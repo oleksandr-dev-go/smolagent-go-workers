@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"log"
+	"time"
 
 	// Import pure Go SQLite driver
 	_ "modernc.org/sqlite"
@@ -59,6 +60,16 @@ func main() {
 		log.Fatalf("Execution error: %v", err)
 	}
 	fmt.Printf("Result:\n%s\n", result2)
+
+	// Wait briefly for the 2nd hit's background compilation so the 3rd hit can use the binary.
+	time.Sleep(1500 * time.Millisecond)
+
+	fmt.Println("\n--- Request 3: Third execution after background build ---")
+	res3, err := r.Route(ctx, patternKey, taskQuery)
+	if err != nil {
+		log.Fatalf("request 3 failed: %v", err)
+	}
+	fmt.Printf("Result:\n%s\n", res3)
 
 	fmt.Println("✨ Orchestration flow completed successfully with Zero Core Impact!")
 }

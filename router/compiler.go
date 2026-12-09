@@ -3,15 +3,39 @@ package router
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"time"
 )
 
 var safePatternRegex = regexp.MustCompile(`[^a-zA-Z0-9_-]+`)
+
+// workerPayload defines the structured JSON request sent to a compiled worker.
+type workerPayload struct {
+	// PatternKey identifies the task pattern for which the worker was synthesized.
+	PatternKey string `json:"pattern_key"`
+	// Task holds the raw task description or query to execute.
+	Task string `json:"task"`
+	// Params stores optional key-value parameters (e.g., limits, filters, or config overrides).
+	Params map[string]string `json:"params,omitempty"`
+}
+
+// workerResponse defines the structured JSON response returned by a compiled worker.
+type workerResponse struct {
+	// PatternKey identifies the task pattern so the orchestrator can match the response to the request.
+	PatternKey string `json:"pattern_key"`
+	// Status indicates the execution outcome ("ok" or "error") without extra status codes at this stage.
+	Status string `json:"status"`
+	// Output holds the text or serialized result produced by the worker.
+	Output string `json:"output,omitempty"`
+	// Error contains a concise failure reason when Status is "error", or remains empty on success.
+	Error string `json:"error,omitempty"`
+}
 
 // CompiledWorker executes a standalone compiled Go worker binary for a recurring pattern.
 type CompiledWorker struct {
@@ -20,21 +44,43 @@ type CompiledWorker struct {
 	timeout    time.Duration
 }
 
-// Execute runs the standalone compiled worker binary as an isolated process.
+// Execute sends a JSON request to the compiled worker binary and decodes its JSON response.
 func (w *CompiledWorker) Execute(ctx context.Context, input string) (string, error) {
+	req := workerPayload{
+		PatternKey: w.patternKey,
+		Task:       input,
+	}
+
+	rawReq, err := json.Marshal(req)
+	if err != nil {
+		return "", fmt.Errorf("marshal worker JSON payload: %w", err)
+	}
+
 	runCtx, cancel := context.WithTimeout(ctx, w.timeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(runCtx, w.binaryPath, input)
+	cmd := exec.CommandContext(runCtx, w.binaryPath, string(rawReq))
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 
 	if err := cmd.Run(); err != nil {
-		return "", fmt.Errorf("compiled worker failed (%w): %s", err, stderr.String())
+		return "", fmt.Errorf("compiled worker failed (%w): %s", err, strings.TrimSpace(stderr.String()))
 	}
 
-	return stdout.String(), nil
+	var resp workerResponse
+	if err := json.Unmarshal(stdout.Bytes(), &resp); err != nil {
+		return "", fmt.Errorf("decode worker JSON response (%w): raw=%q", err, strings.TrimSpace(stdout.String()))
+	}
+
+	if resp.Status != "ok" {
+		if resp.Error == "" {
+			resp.Error = "unknown worker error"
+		}
+		return "", fmt.Errorf("worker returned status %q: %s", resp.Status, resp.Error)
+	}
+
+	return resp.Output, nil
 }
 
 // GenerateAndCompileWorker generates a standalone Go microservice/worker source file
@@ -67,26 +113,74 @@ func GenerateAndCompileWorker(ctx context.Context, baseDir string, patternKey st
 
 	srcPath := filepath.Join(workerDir, "main.go")
 
-	// Generated standalone worker source code with English comments.
-	// In the next iteration, an LLM can synthesize domain-specific logic here.
+	// Generated standalone worker source code speaking JSON request/response.
+	// Core orchestrator code remains untouched (Zero Core Impact).
 	workerSource := fmt.Sprintf(`package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"strings"
 )
 
+type workerPayload struct {
+	// PatternKey identifies the task pattern for which the worker was synthesized.
+	PatternKey string `+"`json:\"pattern_key\"`"+`
+	// Task holds the raw task description or query to execute.
+	Task string `+"`json:\"task\"`"+`
+	// Params stores optional key-value parameters (e.g., limits, filters, or config overrides).
+	Params map[string]string `+"`json:\"params,omitempty\"`"+`
+}
+
+type workerResponse struct {
+	// PatternKey identifies the task pattern so the orchestrator can match the response to the request.
+	PatternKey string `+"`json:\"pattern_key\"`"+`
+	// Status indicates the execution outcome ("ok" or "error") without extra status codes at this stage.
+	Status string `+"`json:\"status\"`"+`
+	// Output holds the text or serialized result produced by the worker.
+	Output string `+"`json:\"output,omitempty\"`"+`
+	// Error contains a concise failure reason when Status is "error", or remains empty on success.
+	Error string `+"`json:\"error,omitempty\"`"+`
+}
+
 // Standalone worker generated for recurring pattern: %s.
 // Core orchestrator code remains untouched (Zero Core Impact).
 func main() {
-	payload := strings.Join(os.Args[1:], " ")
-	if payload == "" {
-		payload = "default_task"
+	raw := strings.TrimSpace(strings.Join(os.Args[1:], " "))
+	if raw == "" {
+		raw = "{\"pattern_key\":\"%s\",\"task\":\"default_task\"}"
 	}
-	fmt.Printf("[standalone-worker:%s] processed: %%s\n", payload)
+
+	var req workerPayload
+	if err := json.Unmarshal([]byte(raw), &req); err != nil {
+		resp := workerResponse{
+			PatternKey: "%s",
+			Status:     "error",
+			Error:      fmt.Sprintf("invalid JSON request: %%v", err),
+		}
+		_ = json.NewEncoder(os.Stdout).Encode(resp)
+		return
+	}
+
+	pattern := req.PatternKey
+	if pattern == "" {
+		pattern = "%s"
+	}
+
+	task := req.Task
+	if task == "" {
+		task = "default_task"
+	}
+
+	resp := workerResponse{
+		PatternKey: pattern,
+		Status:     "ok",
+		Output:     fmt.Sprintf("[standalone-worker:%%s] processed task: %%s (params_count=%%d)", pattern, task, len(req.Params)),
+	}
+	_ = json.NewEncoder(os.Stdout).Encode(resp)
 }
-`, patternKey, cleanKey)
+`, patternKey, cleanKey, cleanKey, cleanKey)
 
 	if err := os.WriteFile(srcPath, []byte(workerSource), 0o644); err != nil {
 		return nil, fmt.Errorf("write generated worker source: %w", err)
